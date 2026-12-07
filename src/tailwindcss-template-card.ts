@@ -99,6 +99,19 @@ export class TailwindTemplateCard extends LitElement {
   private _actionListener?: (ev: Event) => void;
   private _entityActionListeners = new WeakMap<HTMLElement, (ev: Event) => void>();
 
+  // Listeners for inner elements that carry their own action
+  private _delegatedActionTarget?: Element;
+  private _delegatedActionHandlers?: {
+    click: EventListener;
+    keydown: EventListener;
+    pointerdown: EventListener;
+    pointerup: EventListener;
+    pointercancel: EventListener;
+  };
+  private _holdTimer?: number;
+  private _suppressNextClick = false;
+  private _pendingTap?: { node: HTMLElement; timer: number };
+
   private _detectedEntities: string[] = [];
   private _lastDetectedContent?: string;
   private _lastAutoDetectSetting?: boolean;
@@ -159,6 +172,25 @@ export class TailwindTemplateCard extends LitElement {
   public connectedCallback(): void {
     super.connectedCallback();
     this._setupTwind();
+
+    // Tabs and pop-ups detach a card and later put the same element back
+    if (this.hasUpdated) {
+      this._restoreAfterReattach();
+    }
+  }
+
+  /**
+   * Put back everything _cleanup() removed. Legacy `actions` listeners sit on
+   * the rendered elements themselves, which survive a detach, so they stay.
+   */
+  private _restoreAfterReattach(): void {
+    if (!this._config || !this.hass) return;
+
+    this._initializeServices();
+    this._setupActionHandlers();
+    this._setupCardActions();
+    this._setupResizeObserver();
+    this._notifyCardResize();
   }
 
   /**
@@ -173,11 +205,7 @@ export class TailwindTemplateCard extends LitElement {
    * Clean up subscriptions and observers
    */
   private _cleanup(): void {
-    // Unsubscribe from template updates
-    if (this._templateSubscription) {
-      this._templateSubscription.then((unsub) => unsub?.());
-      this._templateSubscription = undefined;
-    }
+    this._unsubscribeTemplate();
 
     // Clear debounce timeout
     if (this._renderDebounceTimeout) {
@@ -212,7 +240,6 @@ export class TailwindTemplateCard extends LitElement {
       const target = this._delegatedActionTarget;
       const handlers = this._delegatedActionHandlers;
       target.removeEventListener('click', handlers.click);
-      target.removeEventListener('dblclick', handlers.dblclick);
       target.removeEventListener('keydown', handlers.keydown);
       target.removeEventListener('pointerdown', handlers.pointerdown);
       target.removeEventListener('pointerup', handlers.pointerup);
@@ -224,6 +251,19 @@ export class TailwindTemplateCard extends LitElement {
       clearTimeout(this._holdTimer);
       this._holdTimer = undefined;
     }
+    if (this._pendingTap) {
+      clearTimeout(this._pendingTap.timer);
+      this._pendingTap = undefined;
+    }
+    this._suppressNextClick = false;
+  }
+
+  private _unsubscribeTemplate(): void {
+    const subscription = this._templateSubscription;
+    this._templateSubscription = undefined;
+    subscription
+      ?.then((unsub) => unsub?.())
+      .catch((error) => console.warn('Template unsubscribe failed:', error));
   }
 
   private _updateDetectedEntities(): void {
@@ -247,7 +287,7 @@ export class TailwindTemplateCard extends LitElement {
   }
 
   private _setupResizeObserver(): void {
-    if (!this.shadowRoot) {
+    if (!this.shadowRoot || !this.isConnected) {
       return;
     }
 
@@ -318,7 +358,8 @@ export class TailwindTemplateCard extends LitElement {
    * Setup Twind for runtime Tailwind CSS
    */
   private _setupTwind(): void {
-    if (!this.shadowRoot) return;
+    // Once per element: the stylesheet and observer survive a re-attach
+    if (!this.shadowRoot || this._twindObserver) return;
 
     const sheet = cssom(new CSSStyleSheet());
     const tw = twind(
@@ -342,7 +383,8 @@ export class TailwindTemplateCard extends LitElement {
    * Initialize services (template engine, camera capabilities)
    */
   private _initializeServices(): void {
-    if (!this.hass) return;
+    // A detached card must not hold a subscription; connectedCallback retries
+    if (!this.hass || !this.isConnected) return;
 
     // Initialize template engine
     this._templateEngine = new TemplateEngine(this.hass);
@@ -360,11 +402,8 @@ export class TailwindTemplateCard extends LitElement {
   private async _subscribeToTemplate(): Promise<void> {
     if (!this._config?.content || !this._templateEngine || !this.hass) return;
 
-    // Clean up existing subscription
-    if (this._templateSubscription) {
-      const unsub = await this._templateSubscription;
-      unsub?.();
-    }
+    // Not awaited, so the card cannot be detached between old and new
+    this._unsubscribeTemplate();
 
     // Check if we should use streaming or fallback
     if (this._config.parse_jinja !== false) {
@@ -525,6 +564,10 @@ export class TailwindTemplateCard extends LitElement {
     if (changedProperties.has('_renderedContent')) {
       this._applyBindings();
       this._setupActionHandlers();
+      const container = this.shadowRoot?.querySelector('.content');
+      if (container) {
+        this._setupLegacyActions(container);
+      }
       this._setupEntityActionBindings();
       this._applyHassToContent();
       if (typeof (this as any)._setupResizeObserver === 'function') {
@@ -563,7 +606,7 @@ export class TailwindTemplateCard extends LitElement {
    * Check if watched entities have changed
    */
   private _checkEntityChanges(): void {
-    if (!this.hass || this._config?.always_update) return;
+    if (!this.hass || !this.isConnected || this._config?.always_update) return;
 
     const entities = this._getWatchedEntities();
     let hasChanges = false;
@@ -692,101 +735,142 @@ export class TailwindTemplateCard extends LitElement {
   }
 
   /**
-   * Setup action handlers on elements with data-ha-action attribute
+   * Handle gestures on inner elements that carry their own action
+   * (data-ha-action or data-entity). The card's tap/hold/double-tap actions
+   * are handled by _setupCardActions, which skips these elements.
    */
   private _setupActionHandlers(): void {
-    if (!this.shadowRoot) return;
+    if (!this.shadowRoot || !this.isConnected) return;
 
     const container = this.shadowRoot.querySelector('.content');
-    if (!container) return;
+    if (!container || this._delegatedActionTarget === container) return;
 
-    if (this._delegatedActionTarget !== container) {
-      if (this._delegatedActionTarget && this._delegatedActionHandlers) {
-        const target = this._delegatedActionTarget;
-        const handlers = this._delegatedActionHandlers;
-        target.removeEventListener('click', handlers.click);
-        target.removeEventListener('dblclick', handlers.dblclick);
-        target.removeEventListener('keydown', handlers.keydown);
-        target.removeEventListener('pointerdown', handlers.pointerdown);
-        target.removeEventListener('pointerup', handlers.pointerup);
-        target.removeEventListener('pointercancel', handlers.pointercancel);
+    const clickHandler = (ev: Event): void => {
+      if (this._suppressNextClick) {
+        this._suppressNextClick = false;
+        return;
       }
+      const node = this._findActionNode(ev);
+      if (node) {
+        this._handleInnerTap(node);
+      }
+    };
+    const keydownHandler = (ev: Event): void => {
+      const { key, repeat } = ev as KeyboardEvent;
+      if (repeat || (key !== 'Enter' && key !== ' ')) return;
+      const node = this._findActionNode(ev);
+      if (node) {
+        ev.preventDefault();
+        this._dispatchInnerAction('tap', node);
+      }
+    };
+    const pointerdownHandler = (ev: Event): void => {
+      if ((ev as PointerEvent).button > 0) return;
+      this._suppressNextClick = false;
+      if (this._holdTimer) {
+        clearTimeout(this._holdTimer);
+      }
+      // Look the element up now: the event path is empty once dispatch ends
+      const node = this._findActionNode(ev);
+      if (!node) return;
+      this._holdTimer = window.setTimeout(() => {
+        if (this._dispatchInnerAction('hold', node)) {
+          this._suppressNextClick = true;
+        }
+      }, 500);
+    };
+    const endHoldHandler = (): void => {
+      if (this._holdTimer) {
+        clearTimeout(this._holdTimer);
+        this._holdTimer = undefined;
+      }
+    };
 
-      const clickHandler = (ev: Event): void => {
-        if (this._suppressNextClick) {
-          this._suppressNextClick = false;
-          return;
-        }
-        this._dispatchDelegatedAction('tap', ev);
-      };
-      const doubleClickHandler = (ev: Event): void => {
-        this._dispatchDelegatedAction('double_tap', ev);
-      };
-      const keydownHandler = (ev: KeyboardEvent): void => {
-        if (ev.repeat) return;
-        if (ev.key === 'Enter' || ev.key === ' ') {
-          ev.preventDefault();
-          this._dispatchDelegatedAction('tap', ev);
-        }
-      };
-      const pointerdownHandler = (ev: PointerEvent): void => {
-        if (ev.button !== undefined && ev.button !== 0) {
-          return;
-        }
-        if (this._holdTimer) {
-          clearTimeout(this._holdTimer);
-        }
-        this._holdTimer = window.setTimeout(() => {
-          const handled = this._dispatchDelegatedAction('hold', ev);
-          if (handled) {
-            this._suppressNextClick = true;
-          }
-        }, 500);
-      };
-      const pointerupHandler = (): void => {
-        if (this._holdTimer) {
-          clearTimeout(this._holdTimer);
-          this._holdTimer = undefined;
-        }
-      };
-      const pointercancelHandler = (): void => {
-        if (this._holdTimer) {
-          clearTimeout(this._holdTimer);
-          this._holdTimer = undefined;
-        }
-      };
+    container.addEventListener('click', clickHandler);
+    container.addEventListener('keydown', keydownHandler);
+    container.addEventListener('pointerdown', pointerdownHandler);
+    container.addEventListener('pointerup', endHoldHandler);
+    container.addEventListener('pointercancel', endHoldHandler);
 
-      container.addEventListener('click', clickHandler);
-      container.addEventListener('dblclick', doubleClickHandler);
-      container.addEventListener('keydown', keydownHandler);
-      container.addEventListener('pointerdown', pointerdownHandler);
-      container.addEventListener('pointerup', pointerupHandler);
-      container.addEventListener('pointercancel', pointercancelHandler);
-
-      this._delegatedActionTarget = container;
-      this._delegatedActionHandlers = {
-        click: clickHandler,
-        dblclick: doubleClickHandler,
-        keydown: keydownHandler,
-        pointerdown: pointerdownHandler,
-        pointerup: pointerupHandler,
-        pointercancel: pointercancelHandler,
-      };
-    }
-
-    // Handle legacy actions from config
-    this._setupLegacyActions(container);
+    this._delegatedActionTarget = container;
+    this._delegatedActionHandlers = {
+      click: clickHandler,
+      keydown: keydownHandler,
+      pointerdown: pointerdownHandler,
+      pointerup: endHoldHandler,
+      pointercancel: endHoldHandler,
+    };
   }
 
-  private _dispatchDelegatedAction(actionType: 'tap' | 'hold' | 'double_tap', ev: Event): boolean {
+  /**
+   * The element under the event that has its own action, if there is one.
+   * It owns the whole gesture; otherwise the card does.
+   */
+  private _findActionNode(ev: Event): HTMLElement | null {
+    const container = this.shadowRoot?.querySelector('.content');
+    const path = ev.composedPath();
+    const end = container ? path.indexOf(container) : -1;
+
+    // composedPath, not closest(): a tap can start inside an ha-icon's shadow root
+    for (const node of path.slice(0, Math.max(end, 0))) {
+      if (
+        node instanceof Element &&
+        (node.hasAttribute('data-ha-action') || node.hasAttribute('data-entity'))
+      ) {
+        return node as HTMLElement;
+      }
+    }
+    return null;
+  }
+
+  private _ownedByInnerAction = (ev: Event): boolean => this._findActionNode(ev) !== null;
+
+  /**
+   * Tap an inner element, waiting for a second tap only if it has a
+   * double-tap action.
+   */
+  private _handleInnerTap(node: HTMLElement): void {
+    const pending = this._pendingTap;
+    if (pending) {
+      clearTimeout(pending.timer);
+      this._pendingTap = undefined;
+      if (pending.node === node) {
+        this._dispatchInnerAction('double_tap', node);
+        return;
+      }
+      this._dispatchInnerAction('tap', pending.node);
+    }
+
+    // data-ha-action names one action for the element, so it has no double tap
+    const entity = node.closest('[data-entity]')?.getAttribute('data-entity');
+    const doubleTap =
+      (entity ? this._config.entity_actions?.[entity]?.double_tap_action : undefined) ??
+      this._config.double_tap_action;
+
+    if (node.closest('[data-ha-action]') || !hasAction(doubleTap)) {
+      this._dispatchInnerAction('tap', node);
+      return;
+    }
+
+    this._pendingTap = {
+      node,
+      timer: window.setTimeout(() => {
+        this._pendingTap = undefined;
+        this._dispatchInnerAction('tap', node);
+      }, 250),
+    };
+  }
+
+  private _dispatchInnerAction(
+    actionType: 'tap' | 'hold' | 'double_tap',
+    actionNode: HTMLElement
+  ): boolean {
     if (!this.hass || !this._config) {
       return false;
     }
 
-    const target = this._getEventTargetElement(ev);
-    const actionNode = target?.closest?.('[data-ha-action], [data-entity]') as HTMLElement | null;
-    const entity = actionNode?.closest?.('[data-entity]')?.getAttribute('data-entity') ?? undefined;
-    const haActionNode = actionNode?.closest?.('[data-ha-action]') as HTMLElement | null;
+    const entity = actionNode.closest('[data-entity]')?.getAttribute('data-entity') ?? undefined;
+    const haActionNode = actionNode.closest('[data-ha-action]') as HTMLElement | null;
     const haAction = haActionNode?.getAttribute('data-ha-action') ?? undefined;
     const actionConfigStr = haActionNode?.getAttribute('data-action-config');
 
@@ -814,7 +898,7 @@ export class TailwindTemplateCard extends LitElement {
       }
     }
 
-    const actionConfig = { ...this._config, entity };
+    const actionConfig = { ...this._config, entity: entity ?? this._config.entity };
     if (actionType === 'tap') {
       actionConfig.tap_action = manualActionConfig ?? resolvedTap;
     } else if (actionType === 'hold') {
@@ -836,7 +920,6 @@ export class TailwindTemplateCard extends LitElement {
 
     if (this._config.debug) {
       console.debug('Action dispatch', {
-        clicked: target,
         actionNode,
         entity,
         actionConfig: actionToCheck,
@@ -846,17 +929,6 @@ export class TailwindTemplateCard extends LitElement {
 
     handleAction(this, this.hass, actionConfig, actionType);
     return true;
-  }
-
-  private _getEventTargetElement(ev: Event): HTMLElement | null {
-    const path = (ev.composedPath?.() || []) as Array<EventTarget>;
-    for (const entry of path) {
-      if (entry instanceof HTMLElement) {
-        return entry;
-      }
-    }
-    const target = ev.target;
-    return target instanceof HTMLElement ? target : null;
   }
 
   private _setupEntityActionBindings(): void {
@@ -956,7 +1028,7 @@ export class TailwindTemplateCard extends LitElement {
   }
 
   private _setupCardActions(): void {
-    if (!this.shadowRoot || !this._config) {
+    if (!this.shadowRoot || !this._config || !this.isConnected) {
       return;
     }
 
@@ -983,7 +1055,7 @@ export class TailwindTemplateCard extends LitElement {
     }
 
     if (hasAnyAction) {
-      setActionHandler(card, { hasHold, hasDoubleClick });
+      setActionHandler(card, { hasHold, hasDoubleClick, ignore: this._ownedByInnerAction });
       card.addEventListener('action', this._actionListener);
     } else {
       removeActionHandler(card);
@@ -992,7 +1064,7 @@ export class TailwindTemplateCard extends LitElement {
   }
 
   /**
-   * Setup legacy action handlers from config
+   * Setup legacy action handlers from config (once per rendered content)
    */
   private _setupLegacyActions(container: Element): void {
     if (!this._config?.actions) return;

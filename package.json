@@ -1,6 +1,6 @@
 {
   "name": "tailwindcss-template-card",
-  "version": "3.2.0",
+  "version": "3.2.6",
   "description": "A Home Assistant custom card that renders Jinja2 templates with Tailwind CSS styling",
   "author": "chintito4ever",
   "license": "MIT",

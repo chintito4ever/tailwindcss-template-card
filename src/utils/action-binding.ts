@@ -2,6 +2,8 @@ export interface ActionHandlerOptions {
   hasHold?: boolean;
   hasDoubleClick?: boolean;
   disabled?: boolean;
+  /** Return true for a gesture that belongs to something else, e.g. an inner element with its own action. */
+  ignore?: (ev: Event) => boolean;
 }
 
 type ActionType = 'tap' | 'hold' | 'double_tap';
@@ -16,15 +18,18 @@ interface ActionHandlerState {
   firstClick: boolean;
   held: boolean;
   cancelled: boolean;
+  ignored: boolean;
+  lastTouch: number;
 }
 
 interface ActionHandlerBinding {
   options: ActionHandlerOptions;
-  isTouch: boolean;
   handlers: {
     contextMenu: (ev: Event) => void;
-    start: (ev: Event) => void;
-    end: (ev: Event) => void;
+    touchStart: (ev: Event) => void;
+    touchEnd: () => void;
+    mouseDown: (ev: MouseEvent) => void;
+    mouseUp: (ev: MouseEvent) => void;
     cancel: () => void;
     click: (ev: Event) => void;
     keydown: (ev: KeyboardEvent) => void;
@@ -33,8 +38,9 @@ interface ActionHandlerBinding {
 }
 
 const bindings = new WeakMap<HTMLElement, ActionHandlerBinding>();
-const isTouch = 'ontouchstart' in window || navigator.maxTouchPoints > 0;
 const HOLD_TIME = 500;
+// Browsers replay a touch as mouse events shortly afterwards; ignore those.
+const EMULATED_MOUSE_WINDOW = 1000;
 
 const fireAction = (element: HTMLElement, action: ActionType): void => {
   const event = new CustomEvent<ActionHandlerDetail>('action', {
@@ -51,7 +57,7 @@ export const removeActionHandler = (element: HTMLElement): void => {
     return;
   }
 
-  const { handlers, isTouch: touch, state } = binding;
+  const { handlers, state } = binding;
   if (state.timer) {
     clearTimeout(state.timer);
   }
@@ -60,15 +66,12 @@ export const removeActionHandler = (element: HTMLElement): void => {
   }
 
   element.removeEventListener('contextmenu', handlers.contextMenu);
-  if (touch) {
-    element.removeEventListener('touchstart', handlers.start);
-    element.removeEventListener('touchend', handlers.end);
-    element.removeEventListener('touchcancel', handlers.cancel);
-  } else {
-    element.removeEventListener('mousedown', handlers.start);
-    element.removeEventListener('mouseup', handlers.end);
-    element.removeEventListener('mouseleave', handlers.cancel);
-  }
+  element.removeEventListener('touchstart', handlers.touchStart);
+  element.removeEventListener('touchend', handlers.touchEnd);
+  element.removeEventListener('touchcancel', handlers.cancel);
+  element.removeEventListener('mousedown', handlers.mouseDown);
+  element.removeEventListener('mouseup', handlers.mouseUp);
+  element.removeEventListener('mouseleave', handlers.cancel);
   element.removeEventListener('click', handlers.click);
   element.removeEventListener('keydown', handlers.keydown);
   bindings.delete(element);
@@ -100,6 +103,8 @@ export const setActionHandler = (element: HTMLElement, options?: ActionHandlerOp
     firstClick: false,
     held: false,
     cancelled: false,
+    ignored: false,
+    lastTouch: 0,
   };
 
   const contextMenuHandler = (ev: Event): void => {
@@ -114,11 +119,12 @@ export const setActionHandler = (element: HTMLElement, options?: ActionHandlerOp
     e.returnValue = false;
   };
 
-  const start = (): void => {
+  const start = (ev: Event): void => {
     state.cancelled = false;
     state.held = false;
+    state.ignored = options.ignore?.(ev) ?? false;
 
-    if (options.hasHold) {
+    if (options.hasHold && !state.ignored) {
       state.timer = window.setTimeout(() => {
         if (!state.cancelled) {
           state.held = true;
@@ -134,7 +140,7 @@ export const setActionHandler = (element: HTMLElement, options?: ActionHandlerOp
       state.timer = undefined;
     }
 
-    if (state.cancelled || state.held) {
+    if (state.cancelled || state.held || state.ignored) {
       return;
     }
 
@@ -166,6 +172,31 @@ export const setActionHandler = (element: HTMLElement, options?: ActionHandlerOp
     }
   };
 
+  // Both input types are bound: a touchscreen computer also has a mouse.
+  const isEmulated = (): boolean => Date.now() - state.lastTouch < EMULATED_MOUSE_WINDOW;
+
+  const touchStart = (ev: Event): void => {
+    state.lastTouch = Date.now();
+    start(ev);
+  };
+
+  const touchEnd = (): void => {
+    state.lastTouch = Date.now();
+    end();
+  };
+
+  const mouseDown = (ev: MouseEvent): void => {
+    if (ev.button === 0 && !isEmulated()) {
+      start(ev);
+    }
+  };
+
+  const mouseUp = (ev: MouseEvent): void => {
+    if (ev.button === 0 && !isEmulated()) {
+      end();
+    }
+  };
+
   const clickHandler = (ev: Event): void => {
     if (state.held) {
       ev.preventDefault();
@@ -174,7 +205,7 @@ export const setActionHandler = (element: HTMLElement, options?: ActionHandlerOp
   };
 
   const keydownHandler = (ev: KeyboardEvent): void => {
-    if (ev.repeat) {
+    if (ev.repeat || options.ignore?.(ev)) {
       return;
     }
     if (ev.key === 'Enter' || ev.key === ' ') {
@@ -184,25 +215,23 @@ export const setActionHandler = (element: HTMLElement, options?: ActionHandlerOp
   };
 
   element.addEventListener('contextmenu', contextMenuHandler);
-  if (isTouch) {
-    element.addEventListener('touchstart', start, { passive: true });
-    element.addEventListener('touchend', end);
-    element.addEventListener('touchcancel', cancel);
-  } else {
-    element.addEventListener('mousedown', start, { passive: true });
-    element.addEventListener('mouseup', end);
-    element.addEventListener('mouseleave', cancel);
-  }
+  element.addEventListener('touchstart', touchStart, { passive: true });
+  element.addEventListener('touchend', touchEnd);
+  element.addEventListener('touchcancel', cancel);
+  element.addEventListener('mousedown', mouseDown, { passive: true });
+  element.addEventListener('mouseup', mouseUp);
+  element.addEventListener('mouseleave', cancel);
   element.addEventListener('click', clickHandler);
   element.addEventListener('keydown', keydownHandler);
 
   bindings.set(element, {
     options,
-    isTouch,
     handlers: {
       contextMenu: contextMenuHandler,
-      start,
-      end,
+      touchStart,
+      touchEnd,
+      mouseDown,
+      mouseUp,
       cancel,
       click: clickHandler,
       keydown: keydownHandler,
