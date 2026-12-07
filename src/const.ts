@@ -7,7 +7,7 @@ import type { TailwindTemplateCardConfig, LayoutOptions, PluginsConfig, CodeEdit
 /**
  * Card version
  */
-export const CARD_VERSION = '3.2.0';
+export const CARD_VERSION = '3.2.6';
 
 /**
  * Default DaisyUI CDN URL
